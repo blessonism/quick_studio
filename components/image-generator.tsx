@@ -1,5 +1,6 @@
 'use client'
 
+import Image from 'next/image'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
@@ -11,7 +12,10 @@ import {
   EyeOff,
   Image as ImageGlyph,
   Key,
+  Layers3,
   Loader2,
+  Upload,
+  X,
   Server,
   Sparkles,
 } from 'lucide-react'
@@ -36,47 +40,96 @@ import {
 import { Textarea } from '@/components/ui/textarea'
 import {
   ASPECT_RATIO_OPTIONS,
+  BUILTIN_EXAMPLE_PROMPTS,
+  clampImageCount,
   DEFAULT_IMAGE_SETTINGS,
+  IMAGE_MODE_OPTIONS,
   IMAGE_COUNT_OPTIONS,
+  IMAGE_QUALITY_OPTIONS,
+  IMAGE_RESPONSE_FORMAT_OPTIONS,
   IMAGE_SETTINGS_STORAGE_KEY,
+  formatFileSize,
+  getImageCountLimit,
+  LEGACY_IMAGE_SETTINGS_STORAGE_KEY,
+  MAX_REFERENCE_IMAGE_COUNT,
+  MAX_REFERENCE_IMAGE_SIZE_BYTES,
+  MAX_REFERENCE_IMAGE_TOTAL_BYTES,
   PROTOCOL_OPTIONS,
   RESOLUTION_OPTIONS,
   getProtocolPreset,
   type GeneratedImageResult,
+  type ImageTaskDiagnostics,
   type ModelOption,
   type ProviderProtocol,
   storedImageSettingsSchema,
   type StoredImageSettings,
 } from '@/lib/image-generation'
-
-const EXAMPLE_PROMPTS = [
-  '电影感夜雨街头，一位穿亮黄色雨衣的女孩站在霓虹灯牌下，镜头微微低角度，湿润地面有丰富倒影。',
-  '高级香水广告海报，透明玻璃瓶中有漂浮的粉色樱花花瓣，棚拍光线，极简奢侈品构图。',
-  '一间未来感建筑工作室，桌上堆满模型与草图，晨光斜照进来，写实摄影风格。',
-  '复古日漫海报，一只戴飞行员护目镜的柴犬驾驶小型飞艇穿过云海，鲜艳但克制的配色。',
-  '电商主图风格的咖啡机产品照，米白色机身，柔和阴影，干净背景，细节清晰。',
-]
 const LEGACY_DEFAULT_BASE_URLS = new Set([
   'https://api.openai.com/v1',
   'https://generativelanguage.googleapis.com/v1beta',
 ])
+const LEGACY_DEFAULT_OPENAI_MODELS = new Set(['gpt-image-1'])
 
 type PreviewTab = 'preview' | 'details'
 type Phase = 'idle' | 'preparing' | 'generating' | 'done'
 
+interface ReferenceImageDraft {
+  id: string
+  file: File
+  previewUrl: string
+  name: string
+  mimeType: string
+  sizeBytes: number
+}
+
+interface SubmittedReferenceImageSnapshot {
+  name: string
+  mimeType: string
+  sizeBytes: number
+}
+
+interface SubmittedRequestSnapshot {
+  prompt: string
+  settings: StoredImageSettings
+  referenceImages: SubmittedReferenceImageSnapshot[]
+  submittedAt: string
+}
+
+function getExamplePrompts(adminConfig: AdminConfig) {
+  const configuredPrompts = adminConfig.defaults.examplePrompts
+    .map((item) => item.trim())
+    .filter(Boolean)
+
+  return configuredPrompts.length > 0 ? configuredPrompts : BUILTIN_EXAMPLE_PROMPTS
+}
+
 function parseStoredSettings() {
   if (typeof window === 'undefined') return DEFAULT_IMAGE_SETTINGS
 
-  const raw = window.localStorage.getItem(IMAGE_SETTINGS_STORAGE_KEY)
+  const raw =
+    window.localStorage.getItem(IMAGE_SETTINGS_STORAGE_KEY) ??
+    window.localStorage.getItem(LEGACY_IMAGE_SETTINGS_STORAGE_KEY)
   if (!raw) return DEFAULT_IMAGE_SETTINGS
 
   try {
     const parsed = storedImageSettingsSchema.safeParse(JSON.parse(raw))
     if (!parsed.success) return DEFAULT_IMAGE_SETTINGS
+    const protocolPreset = getProtocolPreset(parsed.data.protocol)
+
+    if (
+      parsed.data.protocol === 'openai' &&
+      LEGACY_DEFAULT_OPENAI_MODELS.has(parsed.data.model)
+    ) {
+      return {
+        ...parsed.data,
+        model: protocolPreset.defaultModel,
+      }
+    }
+
     if (LEGACY_DEFAULT_BASE_URLS.has(parsed.data.baseUrl)) {
       return {
         ...parsed.data,
-        baseUrl: getProtocolPreset(parsed.data.protocol).defaultBaseUrl,
+        baseUrl: protocolPreset.defaultBaseUrl,
       }
     }
 
@@ -84,6 +137,15 @@ function parseStoredSettings() {
   } catch {
     return DEFAULT_IMAGE_SETTINGS
   }
+}
+
+function canUseEditMode(protocol: ProviderProtocol, adminConfig: AdminConfig) {
+  return (
+    protocol === 'openai' &&
+    adminConfig.features.imageEdit &&
+    adminConfig.fields.referenceImages.visible &&
+    adminConfig.fields.referenceImages.enabled
+  )
 }
 
 function applyAdminConfigToSettings(
@@ -99,9 +161,17 @@ function applyAdminConfigToSettings(
         : enabledProtocols[0]
 
   const protocolPreset = getProtocolPreset(protocol)
+  const fallbackMode =
+    canUseEditMode(protocol, adminConfig) && adminConfig.defaults.mode === 'edit'
+      ? 'edit'
+      : 'generate'
   const next: StoredImageSettings = {
     ...current,
     protocol,
+    mode:
+      adminConfig.fields.mode.visible && adminConfig.fields.mode.enabled
+        ? current.mode
+        : fallbackMode,
     aspectRatio:
       adminConfig.fields.aspectRatio.visible && adminConfig.fields.aspectRatio.enabled
         ? current.aspectRatio
@@ -114,6 +184,15 @@ function applyAdminConfigToSettings(
       adminConfig.fields.imageCount.visible && adminConfig.fields.imageCount.enabled
         ? current.imageCount
         : adminConfig.defaults.imageCount,
+    quality:
+      adminConfig.fields.quality.visible && adminConfig.fields.quality.enabled
+        ? current.quality
+        : adminConfig.defaults.quality,
+    responseFormat:
+      adminConfig.fields.responseFormat.visible &&
+      adminConfig.fields.responseFormat.enabled
+        ? current.responseFormat
+        : adminConfig.defaults.responseFormat,
     baseUrl: current.baseUrl.trim(),
     apiKey: current.apiKey.trim(),
     model: current.model.trim(),
@@ -149,17 +228,65 @@ function applyAdminConfigToSettings(
     next.model = fallbackModel
   }
 
+  if (!canUseEditMode(protocol, adminConfig)) {
+    next.mode = 'generate'
+  }
+
+  next.imageCount = clampImageCount(next.imageCount, next.protocol, next.model)
+
   return next
 }
 
 function applyAdminConfigToPrompt(prompt: string, adminConfig: AdminConfig) {
-  const fallbackPrompt = adminConfig.defaults.prompt.trim() || EXAMPLE_PROMPTS[0]
+  const fallbackPrompt =
+    adminConfig.defaults.prompt.trim() || getExamplePrompts(adminConfig)[0]
 
   if (!adminConfig.fields.prompt.visible || !adminConfig.fields.prompt.enabled) {
     return fallbackPrompt
   }
 
-  return prompt.trim() ? prompt : fallbackPrompt
+  const normalizedPrompt = prompt.trim()
+  if (!normalizedPrompt) {
+    return fallbackPrompt
+  }
+
+  if (
+    adminConfig.defaults.examplePrompts.length > 0 &&
+    BUILTIN_EXAMPLE_PROMPTS.some((item) => item === normalizedPrompt)
+  ) {
+    return fallbackPrompt
+  }
+
+  return prompt
+}
+
+function isValidBaseUrl(value: string) {
+  try {
+    new URL(value)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function createReferenceImageDraft(file: File): ReferenceImageDraft {
+  return {
+    id:
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${file.name}-${file.lastModified}-${file.size}-${Math.random().toString(36).slice(2)}`,
+    file,
+    previewUrl: URL.createObjectURL(file),
+    name: file.name,
+    mimeType: file.type || 'image/png',
+    sizeBytes: file.size,
+  }
+}
+
+function sumReferenceImageBytes(
+  images: Array<{ sizeBytes: number }>,
+) {
+  return images.reduce((total, image) => total + image.sizeBytes, 0)
 }
 
 export function ImageGenerator() {
@@ -168,13 +295,17 @@ export function ImageGenerator() {
   const [settings, setSettings] = useState<StoredImageSettings>(
     DEFAULT_IMAGE_SETTINGS,
   )
-  const [prompt, setPrompt] = useState(EXAMPLE_PROMPTS[0])
+  const [prompt, setPrompt] = useState<string>(BUILTIN_EXAMPLE_PROMPTS[0])
   const [activeTab, setActiveTab] = useState<PreviewTab>('preview')
   const [isGenerating, setIsGenerating] = useState(false)
   const [phase, setPhase] = useState<Phase>('idle')
   const [progress, setProgress] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<GeneratedImageResult | null>(null)
+  const [lastDiagnostics, setLastDiagnostics] =
+    useState<ImageTaskDiagnostics | null>(null)
+  const [lastSubmittedRequest, setLastSubmittedRequest] =
+    useState<SubmittedRequestSnapshot | null>(null)
   const [modelOptions, setModelOptions] = useState<ModelOption[]>([])
   const [isLoadingModels, setIsLoadingModels] = useState(false)
   const [modelLoadError, setModelLoadError] = useState<string | null>(null)
@@ -182,10 +313,15 @@ export function ImageGenerator() {
   const [showApiKey, setShowApiKey] = useState(false)
   const [exampleIndex, setExampleIndex] = useState(0)
   const [copiedPrompt, setCopiedPrompt] = useState(false)
+  const [referenceImages, setReferenceImages] = useState<ReferenceImageDraft[]>([])
   const [imageDimensions, setImageDimensions] = useState<{
     width: number
     height: number
   } | null>(null)
+  const latestSettingsRef = useRef<StoredImageSettings>(DEFAULT_IMAGE_SETTINGS)
+  const latestPromptRef = useRef<string>(BUILTIN_EXAMPLE_PROMPTS[0])
+  const latestReferenceImagesRef = useRef<ReferenceImageDraft[]>([])
+  const referenceInputRef = useRef<HTMLInputElement | null>(null)
   const modelRequestKeyRef = useRef('')
   const progressIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const hasLoadedAdminConfigRef = useRef(false)
@@ -205,20 +341,36 @@ export function ImageGenerator() {
       if (!isMountedRef.current) return
 
       setAdminConfig(nextAdminConfig)
-      setSettings((current) =>
-        applyAdminConfigToSettings(baseSettings ?? current, nextAdminConfig),
-      )
-      setPrompt((current) => applyAdminConfigToPrompt(current, nextAdminConfig))
+      setSettings((current) => {
+        const nextSettings = applyAdminConfigToSettings(
+          baseSettings ?? current,
+          nextAdminConfig,
+        )
+        latestSettingsRef.current = nextSettings
+        return nextSettings
+      })
+      setPrompt((current) => {
+        const nextPrompt = applyAdminConfigToPrompt(current, nextAdminConfig)
+        latestPromptRef.current = nextPrompt
+        return nextPrompt
+      })
     } catch (error) {
       if (!isMountedRef.current) return
 
       setAdminConfig(DEFAULT_ADMIN_CONFIG)
-      setSettings((current) =>
-        applyAdminConfigToSettings(baseSettings ?? current, DEFAULT_ADMIN_CONFIG),
-      )
-      setPrompt((current) =>
-        applyAdminConfigToPrompt(current, DEFAULT_ADMIN_CONFIG),
-      )
+      setSettings((current) => {
+        const nextSettings = applyAdminConfigToSettings(
+          baseSettings ?? current,
+          DEFAULT_ADMIN_CONFIG,
+        )
+        latestSettingsRef.current = nextSettings
+        return nextSettings
+      })
+      setPrompt((current) => {
+        const nextPrompt = applyAdminConfigToPrompt(current, DEFAULT_ADMIN_CONFIG)
+        latestPromptRef.current = nextPrompt
+        return nextPrompt
+      })
 
       if (!silent) {
         toast.error(
@@ -236,10 +388,16 @@ export function ImageGenerator() {
   }, [])
 
   useEffect(() => {
-    void loadAdminConfig()
+    const loadTimer = window.setTimeout(() => {
+      void loadAdminConfig()
+    }, 0)
 
     return () => {
+      window.clearTimeout(loadTimer)
       isMountedRef.current = false
+      latestReferenceImagesRef.current.forEach((image) => {
+        URL.revokeObjectURL(image.previewUrl)
+      })
     }
   }, [loadAdminConfig])
 
@@ -270,6 +428,18 @@ export function ImageGenerator() {
     )
   }, [settings])
 
+  useEffect(() => {
+    latestSettingsRef.current = settings
+  }, [settings])
+
+  useEffect(() => {
+    latestPromptRef.current = prompt
+  }, [prompt])
+
+  useEffect(() => {
+    latestReferenceImagesRef.current = referenceImages
+  }, [referenceImages])
+
   const stopProgressTimer = useCallback(() => {
     if (progressIntervalRef.current) {
       clearInterval(progressIntervalRef.current)
@@ -299,16 +469,6 @@ export function ImageGenerator() {
   const selectedImage = result
     ? result.images[selectedImageIndex] ?? result.images[0] ?? null
     : null
-
-  useEffect(() => {
-    setImageDimensions(null)
-  }, [selectedImage?.imageDataUrl])
-
-  useEffect(() => {
-    if (!adminConfig.features.detailsTab && activeTab === 'details') {
-      setActiveTab('preview')
-    }
-  }, [activeTab, adminConfig.features.detailsTab])
 
   const loadModelOptions = useCallback(async () => {
     const baseUrl = settings.baseUrl.trim()
@@ -408,43 +568,87 @@ export function ImageGenerator() {
   }, [settings.protocol, settings.baseUrl, settings.apiKey, modelOptions.length])
 
   useEffect(() => {
-    const baseUrl = settings.baseUrl.trim()
-    const apiKey = settings.apiKey.trim()
+    const resetTimer = window.setTimeout(() => {
+      const baseUrl = settings.baseUrl.trim()
+      const apiKey = settings.apiKey.trim()
 
-    if (!baseUrl || !apiKey) {
-      modelRequestKeyRef.current = ''
-      setModelOptions([])
-      setModelLoadError(null)
-      setIsLoadingModels(false)
-      return
-    }
+      if (!baseUrl || !apiKey) {
+        modelRequestKeyRef.current = ''
+        setModelOptions([])
+        setModelLoadError(null)
+        setIsLoadingModels(false)
+        return
+      }
 
-    try {
-      new URL(baseUrl)
-    } catch {
-      modelRequestKeyRef.current = ''
-      setModelOptions([])
-      setModelLoadError(null)
-      setIsLoadingModels(false)
-      return
-    }
+      try {
+        new URL(baseUrl)
+      } catch {
+        modelRequestKeyRef.current = ''
+        setModelOptions([])
+        setModelLoadError(null)
+        setIsLoadingModels(false)
+        return
+      }
 
-    const requestKey = `${settings.protocol}::${baseUrl}::${apiKey}`
-    if (modelRequestKeyRef.current !== requestKey) {
-      modelRequestKeyRef.current = ''
-      setModelOptions([])
-      setModelLoadError(null)
+      const requestKey = `${settings.protocol}::${baseUrl}::${apiKey}`
+      if (modelRequestKeyRef.current !== requestKey) {
+        modelRequestKeyRef.current = ''
+        setModelOptions([])
+        setModelLoadError(null)
+      }
+    }, 0)
+
+    return () => {
+      window.clearTimeout(resetTimer)
     }
   }, [settings.protocol, settings.baseUrl, settings.apiKey])
+
+  useEffect(() => {
+    const nextImageCount = clampImageCount(
+      settings.imageCount,
+      settings.protocol,
+      settings.model,
+    )
+    if (nextImageCount === settings.imageCount) {
+      return
+    }
+
+    setSettings((current) => {
+      if (current.imageCount === nextImageCount) {
+        return current
+      }
+
+      const nextSettings = { ...current, imageCount: nextImageCount }
+      latestSettingsRef.current = nextSettings
+      return nextSettings
+    })
+    toast.warning(`当前模型最多支持 ${nextImageCount} 张输出，已自动调整数量。`)
+  }, [settings.imageCount, settings.model, settings.protocol])
 
   const updateSettings = useCallback(
     <K extends keyof StoredImageSettings>(
       key: K,
       value: StoredImageSettings[K],
     ) => {
-      setSettings((current) => ({ ...current, [key]: value }))
+      setSettings((current) => {
+        const nextSettings = { ...current, [key]: value }
+        latestSettingsRef.current = nextSettings
+        return nextSettings
+      })
     },
     [],
+  )
+
+  const handleModeChange = useCallback(
+    (nextMode: StoredImageSettings['mode']) => {
+      if (nextMode === 'edit' && !canUseEditMode(settings.protocol, adminConfig)) {
+        toast.error('当前协议或站点配置不支持参考图编辑')
+        return
+      }
+
+      updateSettings('mode', nextMode)
+    },
+    [adminConfig, settings.protocol, updateSettings],
   )
 
   const handleProtocolChange = useCallback((nextProtocol: ProviderProtocol) => {
@@ -457,9 +661,13 @@ export function ImageGenerator() {
       const currentPreset = getProtocolPreset(current.protocol)
       const nextPreset = getProtocolPreset(nextProtocol)
 
-      return {
+      const nextSettings = {
         ...current,
         protocol: nextProtocol,
+        mode:
+          nextProtocol === 'openai' && canUseEditMode(nextProtocol, adminConfig)
+            ? current.mode
+            : 'generate',
         baseUrl:
           !current.baseUrl || current.baseUrl === currentPreset.defaultBaseUrl
             ? nextPreset.defaultBaseUrl
@@ -469,54 +677,209 @@ export function ImageGenerator() {
             ? nextPreset.defaultModel
             : current.model,
       }
+      nextSettings.imageCount = clampImageCount(
+        current.imageCount,
+        nextSettings.protocol,
+        nextSettings.model,
+      )
+      latestSettingsRef.current = nextSettings
+      return nextSettings
     })
   }, [adminConfig])
 
+  const handleReferenceFilesChange = useCallback(
+    (event: React.ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(event.target.files ?? [])
+      event.target.value = ''
+
+      if (files.length === 0) return
+
+      const invalidFiles = files.filter((file) => !file.type.startsWith('image/'))
+      if (invalidFiles.length > 0) {
+        toast.error('仅支持上传图片文件')
+      }
+
+      const imageFiles = files.filter((file) => file.type.startsWith('image/'))
+      if (imageFiles.length === 0) return
+
+      const currentImages = latestReferenceImagesRef.current
+      const availableSlots = MAX_REFERENCE_IMAGE_COUNT - currentImages.length
+      if (availableSlots <= 0) {
+        toast.error(`最多上传 ${MAX_REFERENCE_IMAGE_COUNT} 张参考图`)
+        return
+      }
+
+      const acceptedBySize = imageFiles.filter((file) => {
+        if (file.size > MAX_REFERENCE_IMAGE_SIZE_BYTES) {
+          return false
+        }
+
+        return true
+      })
+
+      if (acceptedBySize.length < imageFiles.length) {
+        toast.error(`单张参考图不能超过 ${formatFileSize(MAX_REFERENCE_IMAGE_SIZE_BYTES)}`)
+      }
+
+      if (acceptedBySize.length === 0) {
+        return
+      }
+
+      const selectedFiles = acceptedBySize.slice(0, availableSlots)
+      if (selectedFiles.length < acceptedBySize.length) {
+        toast.error(`最多上传 ${MAX_REFERENCE_IMAGE_COUNT} 张参考图`)
+      }
+
+      try {
+        const currentBytes = sumReferenceImageBytes(currentImages)
+        let accumulatedBytes = currentBytes
+        const nextFiles: File[] = []
+
+        for (const file of selectedFiles) {
+          if (accumulatedBytes + file.size > MAX_REFERENCE_IMAGE_TOTAL_BYTES) {
+            toast.error(
+              `参考图总大小不能超过 ${formatFileSize(MAX_REFERENCE_IMAGE_TOTAL_BYTES)}`,
+            )
+            break
+          }
+
+          accumulatedBytes += file.size
+          nextFiles.push(file)
+        }
+
+        if (nextFiles.length === 0) {
+          return
+        }
+
+        const nextImages = nextFiles.map(createReferenceImageDraft)
+        setReferenceImages((current) => {
+          const mergedImages = [...current, ...nextImages]
+          latestReferenceImagesRef.current = mergedImages
+          return mergedImages
+        })
+      } catch (uploadError) {
+        toast.error(
+          uploadError instanceof Error
+            ? uploadError.message
+            : '读取参考图失败，请重试',
+        )
+      }
+    },
+    [],
+  )
+
+  const removeReferenceImage = useCallback((index: number) => {
+    setReferenceImages((current) => {
+      const removedImage = current[index]
+      if (removedImage) {
+        URL.revokeObjectURL(removedImage.previewUrl)
+      }
+      const nextImages = current.filter((_, itemIndex) => itemIndex !== index)
+      latestReferenceImagesRef.current = nextImages
+      return nextImages
+    })
+  }, [])
+
   const handleGenerate = useCallback(async () => {
+    const nextSettings = latestSettingsRef.current
+    const nextPrompt = latestPromptRef.current.trim()
+    const nextReferenceImages = latestReferenceImagesRef.current
+
     if (isGenerating) return
 
-    if (!prompt.trim()) {
+    if (!nextPrompt) {
       setError('请先输入提示词')
       return
     }
 
-    if (!settings.baseUrl.trim() || !settings.apiKey.trim() || !settings.model.trim()) {
+    if (
+      !nextSettings.baseUrl.trim() ||
+      !nextSettings.apiKey.trim() ||
+      !nextSettings.model.trim()
+    ) {
       setError('请先补全 Base URL、API Key 和模型')
       return
+    }
+
+    if (nextSettings.mode === 'edit' && nextReferenceImages.length === 0) {
+      setError('编辑模式至少需要上传一张参考图')
+      return
+    }
+
+    const submittedRequest: SubmittedRequestSnapshot = {
+      prompt: nextPrompt,
+      settings: { ...nextSettings },
+      referenceImages:
+        nextSettings.mode === 'edit'
+          ? nextReferenceImages.map((image) => ({
+              name: image.name,
+              mimeType: image.mimeType,
+              sizeBytes: image.sizeBytes,
+            }))
+          : [],
+      submittedAt: new Date().toISOString(),
     }
 
     setIsGenerating(true)
     setPhase('preparing')
     setError(null)
+    setResult(null)
+    setLastDiagnostics(null)
+    setLastSubmittedRequest(submittedRequest)
     setActiveTab('preview')
     setImageDimensions(null)
     startProgressTimer()
 
     try {
       setPhase('generating')
+      const requestBody = new FormData()
+      requestBody.set('protocol', submittedRequest.settings.protocol)
+      requestBody.set('mode', submittedRequest.settings.mode)
+      requestBody.set('baseUrl', submittedRequest.settings.baseUrl)
+      requestBody.set('apiKey', submittedRequest.settings.apiKey)
+      requestBody.set('model', submittedRequest.settings.model)
+      requestBody.set('aspectRatio', submittedRequest.settings.aspectRatio)
+      requestBody.set('resolution', submittedRequest.settings.resolution)
+      requestBody.set('imageCount', submittedRequest.settings.imageCount)
+      requestBody.set('quality', submittedRequest.settings.quality)
+      requestBody.set('responseFormat', submittedRequest.settings.responseFormat)
+      requestBody.set('prompt', submittedRequest.prompt)
+      requestBody.set('editFieldName', adminConfig.defaults.editFieldName)
+
+      if (submittedRequest.settings.mode === 'edit') {
+        for (const image of nextReferenceImages) {
+          requestBody.append('referenceImages', image.file, image.name)
+        }
+      }
+
       const response = await fetch('/api/generate-image', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          ...settings,
-          prompt: prompt.trim(),
-        }),
+        body: requestBody,
       })
 
       const payload = await response.json().catch(() => null)
       if (!response.ok) {
-        throw new Error(
-          payload?.error || `生成失败（${response.status}）`,
+        setLastDiagnostics(
+          payload?.diagnostics && typeof payload.diagnostics === 'object'
+            ? (payload.diagnostics as ImageTaskDiagnostics)
+            : null,
         )
+        throw new Error(payload?.error || `生成失败（${response.status}）`)
       }
 
-      setResult(payload as GeneratedImageResult)
+      const nextResult = payload as GeneratedImageResult
+      setResult(nextResult)
+      setLastDiagnostics(nextResult.diagnostics)
       setSelectedImageIndex(0)
       setProgress(100)
       setPhase('done')
-      toast.success('图片已生成')
+      if (nextResult.warnings.length > 0) {
+        toast.warning(nextResult.warnings[0])
+      } else {
+        toast.success(
+          submittedRequest.settings.mode === 'edit' ? '图片已编辑' : '图片已生成',
+        )
+      }
     } catch (generationError) {
       const message =
         generationError instanceof Error
@@ -529,7 +892,12 @@ export function ImageGenerator() {
       stopProgressTimer()
       setIsGenerating(false)
     }
-  }, [isGenerating, prompt, settings, startProgressTimer, stopProgressTimer])
+  }, [
+    adminConfig.defaults.editFieldName,
+    isGenerating,
+    startProgressTimer,
+    stopProgressTimer,
+  ])
 
   const handleDownload = useCallback(() => {
     if (!selectedImage) return
@@ -566,40 +934,86 @@ export function ImageGenerator() {
     [handleGenerate],
   )
 
-  const detailsContent = result
-    ? JSON.stringify(
-        {
-          prompt: result.prompt,
-          provider: result.provider,
-          images: result.images.map((image, index) => ({
-            index: index + 1,
-            mimeType: image.mimeType,
-            revisedPrompt: image.revisedPrompt,
-          })),
-          selectedImage: selectedImage ? selectedImageIndex + 1 : null,
-          imageDimensions,
-          textResponse: result.textResponse,
-          generatedAt: result.generatedAt,
-        },
-        null,
-        2,
-      )
-    : ''
+  const detailsContent =
+    result || lastDiagnostics
+      ? JSON.stringify(
+          {
+            status: result ? 'success' : error ? 'error' : 'idle',
+            error,
+            prompt: lastSubmittedRequest?.prompt ?? result?.prompt ?? prompt.trim(),
+            submittedRequest: lastSubmittedRequest
+              ? {
+                  submittedAt: lastSubmittedRequest.submittedAt,
+                  mode: lastSubmittedRequest.settings.mode,
+                  protocol: lastSubmittedRequest.settings.protocol,
+                  model: lastSubmittedRequest.settings.model,
+                  imageCount: Number(lastSubmittedRequest.settings.imageCount),
+                  quality: lastSubmittedRequest.settings.quality,
+                  responseFormat: lastSubmittedRequest.settings.responseFormat,
+                  referenceImageCount: lastSubmittedRequest.referenceImages.length,
+                }
+              : null,
+            provider: result?.provider ?? null,
+            warnings: result?.warnings ?? [],
+            images:
+              result?.images.map((image, index) => ({
+                index: index + 1,
+                mimeType: image.mimeType,
+                sourceType: image.sourceType,
+                revisedPrompt: image.revisedPrompt,
+              })) ?? [],
+            selectedImage: selectedImage ? selectedImageIndex + 1 : null,
+            imageDimensions,
+            textResponse: result?.textResponse ?? null,
+            generatedAt: result?.generatedAt ?? null,
+            diagnostics: (() => {
+              const diagnostics = result?.diagnostics ?? lastDiagnostics
+              if (!diagnostics) return null
+
+              return {
+                ...diagnostics,
+                attempts: adminConfig.features.requestAttempts
+                  ? diagnostics.attempts
+                  : [],
+              }
+            })(),
+          },
+          null,
+          2,
+        )
+      : ''
 
   const protocolPreset = getProtocolPreset(settings.protocol)
+  const examplePrompts = getExamplePrompts(adminConfig)
+  const resolvedActiveTab =
+    adminConfig.features.detailsTab ? activeTab : 'preview'
+  const editModeSupported = canUseEditMode(settings.protocol, adminConfig)
+  const imageCountLimit = getImageCountLimit(settings.protocol, settings.model)
+  const imageCountOptions = IMAGE_COUNT_OPTIONS.filter(
+    (option) => Number(option.value) <= imageCountLimit,
+  )
   const visibleProtocolOptions = PROTOCOL_OPTIONS.filter(
     (option) => adminConfig.protocols[option.value],
   )
   const visibleTabs: PreviewTab[] = adminConfig.features.detailsTab
     ? ['preview', 'details']
     : ['preview']
+  const showModeControl = adminConfig.fields.mode.visible
   const showResolutionControl = adminConfig.fields.resolution.visible
   const showImageCountControl =
     settings.protocol === 'openai' && adminConfig.fields.imageCount.visible
+  const showQualityControl = adminConfig.fields.quality.visible
+  const showResponseFormatControl = adminConfig.fields.responseFormat.visible
+  const showReferenceImageUploader =
+    settings.mode === 'edit' &&
+    adminConfig.features.imageEdit &&
+    adminConfig.fields.referenceImages.visible
   const showImageControls =
     adminConfig.fields.aspectRatio.visible ||
     showResolutionControl ||
-    showImageCountControl
+    showImageCountControl ||
+    showQualityControl ||
+    showResponseFormatControl
   const shouldValidateModelSelection =
     adminConfig.fields.model.visible && adminConfig.fields.model.enabled
   const hasValidSelectedModel = modelOptions.some(
@@ -608,10 +1022,18 @@ export function ImageGenerator() {
   const canSubmitWithModel = shouldValidateModelSelection
     ? hasValidSelectedModel
     : Boolean(settings.model.trim())
+  const safeExampleIndex =
+    exampleIndex < examplePrompts.length ? exampleIndex : 0
+  const canOpenModelSelect =
+    Boolean(settings.baseUrl.trim()) &&
+    Boolean(settings.apiKey.trim()) &&
+    isValidBaseUrl(settings.baseUrl.trim())
   const modelPlaceholder = !settings.baseUrl.trim()
     ? '先输入 Base URL'
     : !settings.apiKey.trim()
       ? '先输入 API Key'
+      : !isValidBaseUrl(settings.baseUrl.trim())
+        ? 'Base URL 格式不正确'
       : isLoadingModels
         ? '正在拉取模型'
         : modelLoadError
@@ -619,6 +1041,7 @@ export function ImageGenerator() {
           : modelOptions.length === 0
             ? '点击下拉拉取模型'
             : '选择模型'
+  const submitLabel = settings.mode === 'edit' ? '开始编辑' : '开始生成'
 
   if (!isAdminConfigReady) {
     return (
@@ -636,37 +1059,76 @@ export function ImageGenerator() {
       <aside className="flex w-full shrink-0 flex-col border-b border-border bg-card md:w-[340px] md:border-b-0 md:border-r xl:w-[388px]">
         <div className="flex flex-1 flex-col overflow-y-auto p-4">
           {adminConfig.fields.protocol.visible && (
-            <>
-              <div className="flex flex-col gap-2">
-                <span className="text-xs font-semibold uppercase tracking-[0.18em] text-muted-foreground">
-                  Protocol
-                </span>
-                <div
-                  className={`grid gap-2 ${
-                    visibleProtocolOptions.length === 1
-                      ? 'grid-cols-1'
-                      : 'grid-cols-2'
-                  }`}
-                >
-                  {visibleProtocolOptions.map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      onClick={() => handleProtocolChange(option.value)}
-                      disabled={isGenerating || !adminConfig.fields.protocol.enabled}
-                      className={`flex items-center justify-center rounded-lg border px-3 py-3 text-center transition-colors disabled:pointer-events-none disabled:opacity-50 ${
-                        settings.protocol === option.value
-                          ? 'border-foreground bg-foreground text-background'
-                          : 'border-input bg-background text-foreground hover:bg-accent'
-                      }`}
-                    >
-                      <p className="text-sm font-semibold">{option.label}</p>
-                    </button>
-                  ))}
-                </div>
+            <div className="flex flex-col gap-2">
+              <span className="text-xs font-semibold uppercase tracking-[0.18em] text-muted-foreground">
+                Protocol
+              </span>
+              <div
+                className={`grid gap-2 ${
+                  visibleProtocolOptions.length === 1
+                    ? 'grid-cols-1'
+                    : 'grid-cols-2'
+                }`}
+              >
+                {visibleProtocolOptions.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    onClick={() => handleProtocolChange(option.value)}
+                    disabled={isGenerating || !adminConfig.fields.protocol.enabled}
+                    className={`flex items-center justify-center rounded-lg border px-3 py-3 text-center transition-colors disabled:pointer-events-none disabled:opacity-50 ${
+                      settings.protocol === option.value
+                        ? 'border-foreground bg-foreground text-background'
+                        : 'border-input bg-background text-foreground hover:bg-accent'
+                    }`}
+                  >
+                    <p className="text-sm font-semibold">{option.label}</p>
+                  </button>
+                ))}
               </div>
+            </div>
+          )}
 
-              <div className="my-5 border-t border-border" />
+          {showModeControl && (
+            <>
+              {adminConfig.fields.protocol.visible && (
+                <div className="my-5 border-t border-border" />
+              )}
+              <div className="space-y-2">
+                <label className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.18em] text-muted-foreground">
+                  <Layers3 className="size-3.5" />
+                  任务模式
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  {IMAGE_MODE_OPTIONS.map((option) => {
+                    const disabled =
+                      isGenerating ||
+                      !adminConfig.fields.mode.enabled ||
+                      (option.value === 'edit' && !editModeSupported)
+
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        onClick={() => handleModeChange(option.value)}
+                        disabled={disabled}
+                        className={`rounded-xl border px-3 py-2 text-sm font-medium transition-colors disabled:pointer-events-none disabled:opacity-50 ${
+                          settings.mode === option.value
+                            ? 'border-foreground bg-foreground text-background'
+                            : 'border-input bg-background text-foreground hover:bg-accent'
+                        }`}
+                      >
+                        {option.label}
+                      </button>
+                    )
+                  })}
+                </div>
+                {!editModeSupported && (
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    当前仅 OpenAI 协议且站点开放上传时支持参考图编辑。
+                  </p>
+                )}
+              </div>
             </>
           )}
 
@@ -674,6 +1136,9 @@ export function ImageGenerator() {
             adminConfig.fields.model.visible ||
             adminConfig.fields.apiKey.visible) && (
             <>
+              {(adminConfig.fields.protocol.visible || showModeControl) && (
+                <div className="my-5 border-t border-border" />
+              )}
               <div className="space-y-3">
                 {adminConfig.fields.baseUrl.visible && (
                   <div className="space-y-1.5">
@@ -707,7 +1172,7 @@ export function ImageGenerator() {
                         disabled={
                           isGenerating ||
                           isLoadingModels ||
-                          modelOptions.length === 0 ||
+                          !canOpenModelSelect ||
                           !adminConfig.fields.model.enabled
                         }
                       >
@@ -844,7 +1309,7 @@ export function ImageGenerator() {
                               <SelectValue placeholder="选择数量" />
                             </SelectTrigger>
                             <SelectContent>
-                              {IMAGE_COUNT_OPTIONS.map((option) => (
+                              {imageCountOptions.map((option) => (
                                 <SelectItem key={option.value} value={option.value}>
                                   {option.label}
                                 </SelectItem>
@@ -854,6 +1319,159 @@ export function ImageGenerator() {
                         </div>
                       )}
                   </div>
+                )}
+
+                {(showQualityControl || showResponseFormatControl) && (
+                  <div
+                    className={`grid gap-3 ${
+                      showQualityControl && showResponseFormatControl
+                        ? 'sm:grid-cols-2'
+                        : 'grid-cols-1'
+                    }`}
+                  >
+                    {showQualityControl && (
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-semibold uppercase tracking-[0.18em] text-muted-foreground">
+                          图片质量
+                        </label>
+                        <Select
+                          value={settings.quality}
+                          onValueChange={(value) =>
+                            updateSettings(
+                              'quality',
+                              value as StoredImageSettings['quality'],
+                            )
+                          }
+                          disabled={isGenerating || !adminConfig.fields.quality.enabled}
+                        >
+                          <SelectTrigger className="w-full">
+                            <SelectValue placeholder="选择质量" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {IMAGE_QUALITY_OPTIONS.map((option) => (
+                              <SelectItem key={option.value} value={option.value}>
+                                {option.label}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    )}
+
+                    {showResponseFormatControl && (
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-semibold uppercase tracking-[0.18em] text-muted-foreground">
+                          返回格式
+                        </label>
+                        <Select
+                          value={settings.responseFormat}
+                          onValueChange={(value) =>
+                            updateSettings(
+                              'responseFormat',
+                              value as StoredImageSettings['responseFormat'],
+                            )
+                          }
+                          disabled={
+                            isGenerating || !adminConfig.fields.responseFormat.enabled
+                          }
+                        >
+                          <SelectTrigger className="w-full">
+                            <SelectValue placeholder="选择返回格式" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {IMAGE_RESPONSE_FORMAT_OPTIONS.map((option) => (
+                              <SelectItem key={option.value} value={option.value}>
+                                {option.label}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="my-5 border-t border-border" />
+            </>
+          )}
+
+          {showReferenceImageUploader && (
+            <>
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <label className="text-xs font-semibold uppercase tracking-[0.18em] text-muted-foreground">
+                    参考图
+                  </label>
+                  <span className="text-xs text-muted-foreground">
+                    {referenceImages.length}/{MAX_REFERENCE_IMAGE_COUNT}
+                  </span>
+                </div>
+
+                <input
+                  ref={referenceInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  className="hidden"
+                  onChange={handleReferenceFilesChange}
+                />
+
+                <button
+                  type="button"
+                  onClick={() => referenceInputRef.current?.click()}
+                  disabled={
+                    isGenerating ||
+                    !adminConfig.fields.referenceImages.enabled ||
+                    referenceImages.length >= MAX_REFERENCE_IMAGE_COUNT
+                  }
+                  className="flex w-full items-center justify-center gap-2 rounded-2xl border border-dashed border-border/80 bg-background/70 px-4 py-4 text-sm font-medium text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+                >
+                  <Upload className="size-4" />
+                  上传参考图
+                </button>
+
+                {referenceImages.length > 0 ? (
+                  <div className="grid grid-cols-2 gap-2">
+                    {referenceImages.map((image, index) => (
+                      <div
+                        key={`${image.name}-${index}`}
+                        className="relative overflow-hidden rounded-2xl border border-border/80 bg-background"
+                      >
+                        <Image
+                          src={image.previewUrl}
+                          alt={image.name}
+                          width={320}
+                          height={192}
+                          unoptimized
+                          className="h-24 w-full object-cover"
+                        />
+                        <div className="flex items-center justify-between gap-2 px-3 py-2">
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-medium text-foreground">
+                              {image.name}
+                            </p>
+                            <p className="text-[11px] text-muted-foreground">
+                              {Math.max(1, Math.round(image.sizeBytes / 1024))} KB
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => removeReferenceImage(index)}
+                            className="rounded-full p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                            aria-label={`移除参考图 ${image.name}`}
+                          >
+                            <X className="size-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="rounded-2xl border border-border/80 bg-background/70 px-4 py-3 text-xs leading-5 text-muted-foreground">
+                    编辑模式会把上传的参考图一并发送到 `images/edits`，并自动兼容
+                    `image[]` / `image` 字段名。
+                  </p>
                 )}
               </div>
 
@@ -874,8 +1492,9 @@ export function ImageGenerator() {
                   <button
                     type="button"
                     onClick={() => {
-                      const nextIndex = (exampleIndex + 1) % EXAMPLE_PROMPTS.length
-                      setPrompt(EXAMPLE_PROMPTS[nextIndex])
+                      const nextIndex = (safeExampleIndex + 1) % examplePrompts.length
+                      latestPromptRef.current = examplePrompts[nextIndex]
+                      setPrompt(examplePrompts[nextIndex])
                       setExampleIndex(nextIndex)
                     }}
                     disabled={isGenerating || !adminConfig.fields.prompt.enabled}
@@ -889,9 +1508,16 @@ export function ImageGenerator() {
               <Textarea
                 id="image-prompt"
                 value={prompt}
-                onChange={(event) => setPrompt(event.target.value)}
+                onChange={(event) => {
+                  latestPromptRef.current = event.target.value
+                  setPrompt(event.target.value)
+                }}
                 onKeyDown={handleKeyDown}
-                placeholder="描述你要生成的图片内容、镜头、材质、情绪、构图与风格。"
+                placeholder={
+                  settings.mode === 'edit'
+                    ? '描述你希望保留什么，再说明要新增、替换或修正的内容。'
+                    : '描述你要生成的图片内容、镜头、材质、情绪、构图与风格。'
+                }
                 disabled={isGenerating || !adminConfig.fields.prompt.enabled}
                 className="min-h-[180px] flex-1 resize-none text-sm leading-7"
               />
@@ -932,18 +1558,19 @@ export function ImageGenerator() {
               !settings.baseUrl.trim() ||
               !settings.apiKey.trim() ||
               !settings.model.trim() ||
+              (settings.mode === 'edit' && referenceImages.length === 0) ||
               !canSubmitWithModel
             }
           >
             {isGenerating ? (
               <>
                 <Loader2 className="animate-spin" />
-                {Math.min(progress, 99)}% 正在生图
+                {Math.min(progress, 99)}% {settings.mode === 'edit' ? '正在编辑' : '正在生图'}
               </>
             ) : (
               <>
                 <Sparkles />
-                开始生成
+                {submitLabel}
               </>
             )}
           </Button>
@@ -959,7 +1586,7 @@ export function ImageGenerator() {
                 type="button"
                 onClick={() => setActiveTab(tab)}
                 className={`rounded-full px-3 py-1.5 text-sm font-medium transition-colors ${
-                  activeTab === tab
+                  resolvedActiveTab === tab
                     ? 'bg-background text-foreground shadow-sm'
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
@@ -975,6 +1602,9 @@ export function ImageGenerator() {
                 {settings.protocol === 'openai' ? 'OpenAI 协议' : 'Gemini 协议'}
               </Badge>
             )}
+            <Badge variant="outline" className="rounded-full px-2.5 py-1">
+              {settings.mode === 'edit' ? '参考图编辑' : '生成新图'}
+            </Badge>
             {adminConfig.features.modelBadge && (
               <Badge variant="outline" className="rounded-full px-2.5 py-1">
                 {canSubmitWithModel ? settings.model : '未选择模型'}
@@ -1005,7 +1635,7 @@ export function ImageGenerator() {
         </div>
 
         <div className="relative min-h-0 flex-1 overflow-hidden">
-          {activeTab === 'preview' ? (
+          {resolvedActiveTab === 'preview' ? (
             <div className="absolute inset-0">
               {isGenerating ? (
                 <div className="relative flex h-full items-center justify-center overflow-hidden bg-[radial-gradient(circle_at_top,#ffe3b7,transparent_30%),radial-gradient(circle_at_right,#d6d4ff,transparent_28%),linear-gradient(180deg,#f8f4ec_0%,#f2efe8_100%)] dark:bg-[radial-gradient(circle_at_top,#3b2c17,transparent_30%),radial-gradient(circle_at_right,#25224a,transparent_28%),linear-gradient(180deg,#17171d_0%,#121218_100%)]">
@@ -1021,13 +1651,17 @@ export function ImageGenerator() {
                       <div className="absolute inset-2 rounded-[1.4rem] border border-dashed border-border/80" />
                     </div>
                     <p className="text-lg font-semibold text-foreground">
-                      正在生成图片
+                      {settings.mode === 'edit' ? '正在处理参考图' : '正在生成图片'}
                     </p>
                     <div className="mt-6 flex items-center gap-2 text-sm text-muted-foreground">
                       <span className="font-mono text-foreground">{Math.min(progress, 99)}%</span>
                       <span>·</span>
                       <span>
-                        {phase === 'preparing' ? '正在整理请求参数' : '正在等待图片返回'}
+                        {phase === 'preparing'
+                          ? '正在整理请求参数'
+                          : settings.mode === 'edit'
+                            ? '正在等待编辑结果返回'
+                            : '正在等待图片返回'}
                       </span>
                     </div>
                   </div>
@@ -1040,17 +1674,33 @@ export function ImageGenerator() {
                       {result.textResponse}
                     </div>
                   )}
+                  {result.warnings.length > 0 && (
+                    <div className="border-b border-amber-500/30 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:bg-amber-500/10 dark:text-amber-100">
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="mt-0.5 size-4 shrink-0" />
+                        <div className="space-y-1">
+                          {result.warnings.map((warning) => (
+                            <p key={warning}>{warning}</p>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                   <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-auto bg-[linear-gradient(45deg,rgba(16,16,16,0.04)_25%,transparent_25%),linear-gradient(-45deg,rgba(16,16,16,0.04)_25%,transparent_25%),linear-gradient(45deg,transparent_75%,rgba(16,16,16,0.04)_75%),linear-gradient(-45deg,transparent_75%,rgba(16,16,16,0.04)_75%),linear-gradient(180deg,#faf8f3_0%,#f6f3ee_100%)] bg-[length:24px_24px] bg-[position:0_0,0_12px,12px_-12px,-12px_0px,0_0] px-4 dark:bg-[linear-gradient(45deg,rgba(255,255,255,0.05)_25%,transparent_25%),linear-gradient(-45deg,rgba(255,255,255,0.05)_25%,transparent_25%),linear-gradient(45deg,transparent_75%,rgba(255,255,255,0.05)_75%),linear-gradient(-45deg,transparent_75%,rgba(255,255,255,0.05)_75%),linear-gradient(180deg,#15151c_0%,#111118_100%)]">
                     <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top,rgba(255,255,255,0.55),transparent_28%)] dark:bg-[radial-gradient(circle_at_top,rgba(255,255,255,0.08),transparent_28%)]" />
                     <div className="relative mx-auto my-4 w-full max-w-[760px] overflow-hidden rounded-[28px] border border-border/80 bg-card p-3 shadow-2xl shadow-black/10 md:my-8 md:p-4">
-                      <img
+                      <Image
                         src={selectedImage.imageDataUrl}
                         alt={`${result.prompt} - 第 ${selectedImageIndex + 1} 张`}
-                        className="max-h-[72vh] w-full min-w-[260px] rounded-[20px] object-contain"
+                        width={1600}
+                        height={1600}
+                        unoptimized
+                        className="max-h-[72vh] h-auto w-full min-w-[260px] rounded-[20px] object-contain"
                         onLoad={(event) => {
+                          const target = event.target as HTMLImageElement
                           setImageDimensions({
-                            width: event.currentTarget.naturalWidth,
-                            height: event.currentTarget.naturalHeight,
+                            width: target.naturalWidth,
+                            height: target.naturalHeight,
                           })
                         }}
                       />
@@ -1063,16 +1713,22 @@ export function ImageGenerator() {
                           <button
                             key={`${result.generatedAt}-${index}`}
                             type="button"
-                            onClick={() => setSelectedImageIndex(index)}
+                            onClick={() => {
+                              setSelectedImageIndex(index)
+                              setImageDimensions(null)
+                            }}
                             className={`shrink-0 overflow-hidden rounded-2xl border p-1.5 text-center transition-colors ${
                               index === selectedImageIndex
                                 ? 'border-foreground bg-background'
                                 : 'border-border bg-background/70 hover:bg-accent'
                             }`}
                           >
-                            <img
+                            <Image
                               src={image.imageDataUrl}
                               alt={`缩略图 ${index + 1}`}
+                              width={80}
+                              height={80}
+                              unoptimized
                               className="h-20 w-20 rounded-xl object-cover"
                             />
                             <span className="mt-2 block text-xs font-medium text-foreground">
@@ -1090,7 +1746,7 @@ export function ImageGenerator() {
                     <div className="mx-auto flex size-14 items-center justify-center rounded-full bg-destructive/10">
                       <AlertCircle className="size-6 text-destructive" />
                     </div>
-                    <p className="mt-4 text-lg font-semibold text-foreground">生成失败</p>
+                    <p className="mt-4 text-lg font-semibold text-foreground">处理失败</p>
                     <p className="mt-2 text-sm leading-6 text-muted-foreground">
                       {error}
                     </p>
@@ -1099,7 +1755,7 @@ export function ImageGenerator() {
                       onClick={handleGenerate}
                       className="mt-5"
                     >
-                      重新尝试
+                      再试一次
                     </Button>
                   </div>
                 </div>
@@ -1113,7 +1769,9 @@ export function ImageGenerator() {
                       还没有图片
                     </p>
                     <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                      输入提示词后点击生成。
+                      {settings.mode === 'edit'
+                        ? '上传参考图并写好修改说明后开始编辑。'
+                        : '输入提示词后点击生成。'}
                     </p>
                   </div>
                 </div>
@@ -1121,7 +1779,7 @@ export function ImageGenerator() {
             </div>
           ) : adminConfig.features.detailsTab ? (
             <div className="absolute inset-0 overflow-auto bg-muted/30">
-              {result ? (
+              {result || lastDiagnostics ? (
                 <pre className="min-h-full p-5 text-sm leading-7 text-foreground">
                   <code className="whitespace-pre-wrap break-words font-mono">
                     {detailsContent}
@@ -1129,7 +1787,7 @@ export function ImageGenerator() {
                 </pre>
               ) : (
                 <div className="flex h-full items-center justify-center px-6 text-center text-sm text-muted-foreground">
-                  生成后这里会显示返回信息。
+                  生成或编辑后，这里会显示请求诊断与返回信息。
                 </div>
               )}
             </div>

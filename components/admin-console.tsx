@@ -15,6 +15,7 @@ import {
   ADMIN_FEATURE_OPTIONS,
   ADMIN_FIELD_OPTIONS,
   DEFAULT_ADMIN_CONFIG,
+  MAX_EXAMPLE_PROMPT_COUNT,
   getEnabledProtocols,
   parseAdminConfig,
   type AdminConfig,
@@ -27,9 +28,15 @@ import {
 } from '@/lib/admin-config-client'
 import {
   ASPECT_RATIO_OPTIONS,
+  BUILTIN_EXAMPLE_PROMPTS,
+  EDIT_FILE_FIELD_OPTIONS,
+  IMAGE_MODE_OPTIONS,
   IMAGE_COUNT_OPTIONS,
+  IMAGE_QUALITY_OPTIONS,
+  IMAGE_RESPONSE_FORMAT_OPTIONS,
   PROTOCOL_OPTIONS,
   RESOLUTION_OPTIONS,
+  getProtocolPreset,
   type ProviderProtocol,
 } from '@/lib/image-generation'
 import { Badge } from '@/components/ui/badge'
@@ -81,6 +88,36 @@ function getStatusLabel(status: SaveStatus) {
     default:
       return '已保存'
   }
+}
+
+function getOptionLabel<T extends { value: string; label: string }>(
+  options: readonly T[],
+  value: string,
+) {
+  return options.find((item) => item.value === value)?.label ?? value
+}
+
+function maskApiKey(value: string) {
+  const normalized = value.trim()
+  if (!normalized) return '未设置'
+  if (normalized.length <= 8) return '已设置'
+  return `${normalized.slice(0, 4)}••••${normalized.slice(-4)}`
+}
+
+function serializeExamplePrompts(prompts: string[]) {
+  return prompts.join('\n\n')
+}
+
+function getEffectiveExamplePrompts(prompts: string[]) {
+  return prompts.length > 0 ? prompts : [...BUILTIN_EXAMPLE_PROMPTS]
+}
+
+function parseExamplePromptsInput(value: string) {
+  return value
+    .split(/\n\s*\n/g)
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .slice(0, MAX_EXAMPLE_PROMPT_COUNT)
 }
 
 export function AdminConsole() {
@@ -273,13 +310,30 @@ export function AdminConsole() {
       key: K,
       value: AdminConfig['defaults'][K],
     ) => {
-      setConfig((current) => ({
-        ...current,
-        defaults: {
+      setConfig((current) => {
+        if (
+          key === 'mode' &&
+          value === 'edit' &&
+          current.defaults.protocol !== 'openai'
+        ) {
+          toast.error('参考图编辑默认模式仅支持 OpenAI 协议')
+          return current
+        }
+
+        const nextDefaults = {
           ...current.defaults,
           [key]: value,
-        },
-      }))
+        }
+
+        if (key === 'protocol' && value === 'gemini' && nextDefaults.mode === 'edit') {
+          nextDefaults.mode = 'generate'
+        }
+
+        return {
+          ...current,
+          defaults: nextDefaults,
+        }
+      })
     },
     [],
   )
@@ -290,6 +344,33 @@ export function AdminConsole() {
   }, [])
 
   const enabledProtocols = getEnabledProtocols(config)
+  const defaultProtocolOption =
+    PROTOCOL_OPTIONS.find((item) => item.value === config.defaults.protocol) ??
+    PROTOCOL_OPTIONS[0]
+  const protocolPreset = getProtocolPreset(config.defaults.protocol)
+  const effectiveBaseUrl =
+    config.defaults.baseUrl.trim() || protocolPreset.defaultBaseUrl
+  const effectiveModel =
+    config.defaults.model.trim() || protocolPreset.defaultModel
+  const effectivePrompt = config.defaults.prompt.trim()
+  const effectiveExamplePrompts = getEffectiveExamplePrompts(
+    config.defaults.examplePrompts,
+  )
+  const examplePromptsText = serializeExamplePrompts(effectiveExamplePrompts)
+  const examplePromptCount = effectiveExamplePrompts.length
+  const effectiveMode = getOptionLabel(IMAGE_MODE_OPTIONS, config.defaults.mode)
+  const effectiveQuality = getOptionLabel(
+    IMAGE_QUALITY_OPTIONS,
+    config.defaults.quality,
+  )
+  const effectiveResponseFormat = getOptionLabel(
+    IMAGE_RESPONSE_FORMAT_OPTIONS,
+    config.defaults.responseFormat,
+  )
+  const effectiveEditFieldName = getOptionLabel(
+    EDIT_FILE_FIELD_OPTIONS,
+    config.defaults.editFieldName,
+  )
 
   return (
     <div className="relative flex min-h-dvh flex-col overflow-hidden bg-background">
@@ -486,7 +567,120 @@ export function AdminConsole() {
                 当某个输入被隐藏或禁用时，前台会优先使用这里的值作为兜底。
               </CardDescription>
             </CardHeader>
-            <CardContent className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+            <CardContent className="space-y-5">
+              <div className="space-y-3">
+                <Label className="text-xs font-semibold uppercase tracking-[0.18em] text-muted-foreground">
+                  当前生效默认值
+                </Label>
+                <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+                  <div className="rounded-2xl border border-border/80 bg-background/75 px-4 py-3">
+                    <p className="text-xs text-muted-foreground">协议</p>
+                    <p className="mt-1 text-sm font-medium text-foreground">
+                      {defaultProtocolOption.label}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-border/80 bg-background/75 px-4 py-3">
+                    <p className="text-xs text-muted-foreground">模式</p>
+                    <p className="mt-1 text-sm font-medium text-foreground">
+                      {effectiveMode}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-border/80 bg-background/75 px-4 py-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <p className="text-xs text-muted-foreground">Base URL</p>
+                      <Badge variant="outline" className="rounded-full px-2 py-0 text-[11px]">
+                        {config.defaults.baseUrl.trim() ? '管理员设置' : '协议预设'}
+                      </Badge>
+                    </div>
+                    <p className="mt-1 break-all text-sm font-medium text-foreground">
+                      {effectiveBaseUrl}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-border/80 bg-background/75 px-4 py-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <p className="text-xs text-muted-foreground">Model</p>
+                      <Badge variant="outline" className="rounded-full px-2 py-0 text-[11px]">
+                        {config.defaults.model.trim() ? '管理员设置' : '协议预设'}
+                      </Badge>
+                    </div>
+                    <p className="mt-1 break-all text-sm font-medium text-foreground">
+                      {effectiveModel}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-border/80 bg-background/75 px-4 py-3">
+                    <p className="text-xs text-muted-foreground">API Key</p>
+                    <p className="mt-1 text-sm font-medium text-foreground">
+                      {maskApiKey(config.defaults.apiKey)}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-border/80 bg-background/75 px-4 py-3">
+                    <p className="text-xs text-muted-foreground">画幅</p>
+                    <p className="mt-1 text-sm font-medium text-foreground">
+                      {getOptionLabel(
+                        ASPECT_RATIO_OPTIONS,
+                        config.defaults.aspectRatio,
+                      )}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-border/80 bg-background/75 px-4 py-3">
+                    <p className="text-xs text-muted-foreground">分辨率</p>
+                    <p className="mt-1 text-sm font-medium text-foreground">
+                      {getOptionLabel(
+                        RESOLUTION_OPTIONS,
+                        config.defaults.resolution,
+                      )}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-border/80 bg-background/75 px-4 py-3">
+                    <p className="text-xs text-muted-foreground">质量</p>
+                    <p className="mt-1 text-sm font-medium text-foreground">
+                      {effectiveQuality}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-border/80 bg-background/75 px-4 py-3">
+                    <p className="text-xs text-muted-foreground">数量</p>
+                    <p className="mt-1 text-sm font-medium text-foreground">
+                      {getOptionLabel(
+                        IMAGE_COUNT_OPTIONS,
+                        config.defaults.imageCount,
+                      )}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-border/80 bg-background/75 px-4 py-3">
+                    <p className="text-xs text-muted-foreground">返回格式</p>
+                    <p className="mt-1 text-sm font-medium text-foreground">
+                      {effectiveResponseFormat}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-border/80 bg-background/75 px-4 py-3">
+                    <p className="text-xs text-muted-foreground">编辑字段名</p>
+                    <p className="mt-1 text-sm font-medium text-foreground">
+                      {effectiveEditFieldName}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-border/80 bg-background/75 px-4 py-3 md:col-span-2 xl:col-span-1">
+                    <p className="text-xs text-muted-foreground">Prompt</p>
+                    <p className="mt-1 line-clamp-3 text-sm font-medium text-foreground">
+                      {effectivePrompt || '未设置'}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-border/80 bg-background/75 px-4 py-3 md:col-span-2 xl:col-span-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <p className="text-xs text-muted-foreground">示例 Prompt</p>
+                      <Badge variant="outline" className="rounded-full px-2 py-0 text-[11px]">
+                        {examplePromptCount} 条
+                      </Badge>
+                    </div>
+                    <p className="mt-1 line-clamp-3 text-sm font-medium text-foreground">
+                      {effectiveExamplePrompts[0] || '未设置'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <Separator />
+
+              <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
               <div className="space-y-1.5">
                 <Label>默认协议</Label>
                 <Select
@@ -509,6 +703,27 @@ export function AdminConsole() {
                         </SelectItem>
                       ) : null
                     })}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label>默认模式</Label>
+                <Select
+                  value={config.defaults.mode}
+                  onValueChange={(value) =>
+                    updateDefault('mode', value as AdminConfig['defaults']['mode'])
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="选择模式" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {IMAGE_MODE_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>
@@ -589,6 +804,27 @@ export function AdminConsole() {
               </div>
 
               <div className="space-y-1.5">
+                <Label>默认质量</Label>
+                <Select
+                  value={config.defaults.quality}
+                  onValueChange={(value) =>
+                    updateDefault('quality', value as AdminConfig['defaults']['quality'])
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="选择质量" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {IMAGE_QUALITY_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
                 <Label>默认数量</Label>
                 <Select
                   value={config.defaults.imageCount}
@@ -609,6 +845,54 @@ export function AdminConsole() {
                 </Select>
               </div>
 
+              <div className="space-y-1.5">
+                <Label>默认返回格式</Label>
+                <Select
+                  value={config.defaults.responseFormat}
+                  onValueChange={(value) =>
+                    updateDefault(
+                      'responseFormat',
+                      value as AdminConfig['defaults']['responseFormat'],
+                    )
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="选择返回格式" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {IMAGE_RESPONSE_FORMAT_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label>编辑字段兼容策略</Label>
+                <Select
+                  value={config.defaults.editFieldName}
+                  onValueChange={(value) =>
+                    updateDefault(
+                      'editFieldName',
+                      value as AdminConfig['defaults']['editFieldName'],
+                    )
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="选择字段策略" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {EDIT_FILE_FIELD_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
               <div className="space-y-1.5 md:col-span-2 xl:col-span-1">
                 <Label>默认 Prompt</Label>
                 <Textarea
@@ -619,6 +903,30 @@ export function AdminConsole() {
                   placeholder="提示词输入被收起时可用这里兜底"
                   className="min-h-[96px] resize-none"
                 />
+              </div>
+
+              <div className="space-y-1.5 md:col-span-2 xl:col-span-3">
+                <div className="flex items-center justify-between gap-3">
+                  <Label>示例 Prompt 列表</Label>
+                  <Badge variant="outline" className="rounded-full px-2 py-0 text-[11px]">
+                    最多 {MAX_EXAMPLE_PROMPT_COUNT} 条
+                  </Badge>
+                </div>
+                <Textarea
+                  value={examplePromptsText}
+                  onChange={(event) =>
+                    updateDefault(
+                      'examplePrompts',
+                      parseExamplePromptsInput(event.target.value),
+                    )
+                  }
+                  rows={10}
+                  placeholder="使用空行分隔多条示例 Prompt。前台“换个示例”会从这里循环读取。"
+                />
+                <p className="text-xs text-muted-foreground">
+                  当前显示 {examplePromptCount} 条；未保存自定义前，默认展示内置示例。
+                </p>
+              </div>
               </div>
             </CardContent>
           </Card>
